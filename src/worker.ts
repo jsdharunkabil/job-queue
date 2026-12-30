@@ -1,6 +1,13 @@
 import { pool } from './db';
 
 type Payload = Record<string, unknown>;
+type Job = {
+  id: string;
+  type: string;
+  payload: Payload;
+  attempts: number;
+  max_attempts: number;
+};
 
 const handlers: Record<string, (payload: Payload) => Promise<void>> = {
   async send_email(payload) {
@@ -25,9 +32,30 @@ async function claimJob() {
          FOR UPDATE SKIP LOCKED
          LIMIT 1
       )
-      RETURNING id, type, payload`,
+      RETURNING id, type, payload, attempts, max_attempts`,
   );
-  return rows[0] as { id: string; type: string; payload: Payload } | undefined;
+  return rows[0] as Job | undefined;
+}
+
+async function handleFailure(job: Job, message: string) {
+  if (job.attempts >= job.max_attempts) {
+    await pool.query(
+      `UPDATE jobs SET status = 'dead', last_error = $2, updated_at = now() WHERE id = $1`,
+      [job.id, message],
+    );
+    console.error(`  job ${job.id} is dead: ${message}`);
+    return;
+  }
+
+  const delay = 2 ** job.attempts; // 2, 4, 8, 16 seconds
+  await pool.query(
+    `UPDATE jobs
+        SET status = 'pending', last_error = $2,
+            run_at = now() + make_interval(secs => $3), updated_at = now()
+      WHERE id = $1`,
+    [job.id, message, delay],
+  );
+  console.error(`  job ${job.id} failed (attempt ${job.attempts}), retrying in ${delay}s`);
 }
 
 let running = true;
@@ -57,11 +85,7 @@ async function main() {
       );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      await pool.query(
-        `UPDATE jobs SET status = 'dead', last_error = $2, updated_at = now() WHERE id = $1`,
-        [job.id, message],
-      );
-      console.error(`  job ${job.id} failed: ${message}`);
+      await handleFailure(job, message);
     }
   }
 

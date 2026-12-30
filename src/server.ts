@@ -39,5 +39,22 @@ app.get('/jobs/:id', async (req, res) => {
   res.json(rows[0]);
 });
 
+app.post('/jobs/:id/retry', async (req, res) => {
+  const { id } = req.params;
+  if (!/^\d{1,18}$/.test(id)) {
+    return res.status(400).json({ error: 'invalid id' });
+  }
+
+  const { rows } = await pool.query(
+    `UPDATE jobs
+        SET status = 'pending', attempts = 0, run_at = now(), updated_at = now()
+      WHERE id = $1 AND status = 'dead'
+      RETURNING id, status`,
+    [id],
+  );
+  if (!rows[0]) return res.status(409).json({ error: 'only dead jobs can be retried' });
+  res.status(202).json(rows[0]);
+});
+
 const port = Number(process.env.PORT ?? 3000);
 app.listen(port, () => console.log(`API listening on ${port}`));
