@@ -16,19 +16,35 @@ app.post('/jobs', async (req, res) => {
     return res.status(400).json({ error: 'payload must be an object' });
   }
 
-  const { rows } = await pool.query(
-    'INSERT INTO jobs (type, payload) VALUES ($1, $2) RETURNING id, status',
-    [type, payload],
+  const key = req.get('Idempotency-Key') ?? null;
+  if (key !== null && (key.length === 0 || key.length > 200)) {
+    return res.status(400).json({ error: 'Idempotency-Key must be 1-200 characters' });
+  }
+
+  const inserted = await pool.query(
+    `INSERT INTO jobs (type, payload, idempotency_key) VALUES ($1, $2, $3)
+     ON CONFLICT (idempotency_key) DO NOTHING
+     RETURNING id, status`,
+    [type, payload, key],
   );
   // 202: accepted, but not done yet
-  res.status(202).json(rows[0]);
+  if (inserted.rows[0]) return res.status(202).json(inserted.rows[0]);
+
+  // The key was used before: return the original job
+  const { rows } = await pool.query(
+    `SELECT id, status, (type = $2 AND payload = $3::jsonb) AS same
+       FROM jobs WHERE idempotency_key = $1`,
+    [key, type, payload],
+  );
+  if (!rows[0].same) {
+    return res.status(409).json({ error: 'Idempotency-Key already used for a different job' });
+  }
+  res.json({ id: rows[0].id, status: rows[0].status });
 });
 
 app.get('/jobs/:id', async (req, res) => {
   const { id } = req.params;
-  if (!/^\d{1,18}$/.test(id)) {
-    return res.status(400).json({ error: 'invalid id' });
-  }
+  if (!/^\d{1,18}$/.test(id)) return res.status(400).json({ error: 'invalid id' });
 
   const { rows } = await pool.query(
     `SELECT id, type, status, attempts, last_error, created_at, updated_at

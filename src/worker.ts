@@ -9,16 +9,33 @@ type Job = {
   max_attempts: number;
 };
 
+// a job stuck in 'processing' this long is treated as abandoned
+const LEASE_SECONDS = 30;
+
 const handlers: Record<string, (payload: Payload) => Promise<void>> = {
   async send_email(payload) {
     if (typeof payload.to !== 'string') throw new Error('payload.to is required');
-    await sleep(500); // simulate a slow email provider
+    // simulate a slow email provider; delayMs lets us test crashes
+    await sleep(Number(payload.delayMs ?? 500));
     console.log(`  email sent to ${payload.to}`);
   },
 };
 
 function sleep(ms: number) {
   return new Promise<void>((resolve) => setTimeout(resolve, ms));
+}
+
+async function recoverStuckJobs() {
+  const { rows } = await pool.query(
+    `UPDATE jobs
+        SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'pending' END,
+            last_error = 'worker timed out', updated_at = now()
+      WHERE status = 'processing'
+        AND updated_at < now() - make_interval(secs => $1)
+      RETURNING id`,
+    [LEASE_SECONDS],
+  );
+  for (const row of rows) console.log(`Recovered stuck job ${row.id}`);
 }
 
 async function claimJob() {
@@ -37,25 +54,31 @@ async function claimJob() {
   return rows[0] as Job | undefined;
 }
 
-async function handleFailure(job: Job, message: string) {
-  if (job.attempts >= job.max_attempts) {
-    await pool.query(
-      `UPDATE jobs SET status = 'dead', last_error = $2, updated_at = now() WHERE id = $1`,
-      [job.id, message],
-    );
-    console.error(`  job ${job.id} is dead: ${message}`);
-    return;
-  }
+// The attempts check stops a slow, timed-out worker from overwriting a newer run
+async function completeJob(job: Job) {
+  await pool.query(
+    `UPDATE jobs SET status = 'completed', updated_at = now()
+      WHERE id = $1 AND status = 'processing' AND attempts = $2`,
+    [job.id, job.attempts],
+  );
+}
 
+async function handleFailure(job: Job, message: string) {
+  const dead = job.attempts >= job.max_attempts;
   const delay = 2 ** job.attempts; // 2, 4, 8, 16 seconds
+
   await pool.query(
     `UPDATE jobs
-        SET status = 'pending', last_error = $2,
-            run_at = now() + make_interval(secs => $3), updated_at = now()
-      WHERE id = $1`,
-    [job.id, message, delay],
+        SET status = $3, last_error = $4,
+            run_at = now() + make_interval(secs => $5), updated_at = now()
+      WHERE id = $1 AND status = 'processing' AND attempts = $2`,
+    [job.id, job.attempts, dead ? 'dead' : 'pending', message, dead ? 0 : delay],
   );
-  console.error(`  job ${job.id} failed (attempt ${job.attempts}), retrying in ${delay}s`);
+  console.error(
+    dead
+      ? `  job ${job.id} is dead: ${message}`
+      : `  job ${job.id} failed (attempt ${job.attempts}), retrying in ${delay}s`,
+  );
 }
 
 let running = true;
@@ -68,6 +91,7 @@ async function main() {
   console.log(`Worker ${process.pid} started`);
 
   while (running) {
+    await recoverStuckJobs();
     const job = await claimJob();
     if (!job) {
       await sleep(1000);
@@ -79,10 +103,7 @@ async function main() {
       const handler = handlers[job.type];
       if (!handler) throw new Error(`no handler for ${job.type}`);
       await handler(job.payload);
-      await pool.query(
-        `UPDATE jobs SET status = 'completed', updated_at = now() WHERE id = $1`,
-        [job.id],
-      );
+      await completeJob(job);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       await handleFailure(job, message);
