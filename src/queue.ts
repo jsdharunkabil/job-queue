@@ -99,3 +99,15 @@ export async function processNext() {
   }
   return true;
 }
+
+export async function runWorker(isRunning: () => boolean) {
+  while (isRunning()) {
+    try {
+      if (!(await processNext())) await sleep(1000);
+    } catch (err) {
+      // e.g. the database is briefly unreachable: wait and try again
+      console.error('worker error:', err);
+      await sleep(5000);
+    }
+  }
+}

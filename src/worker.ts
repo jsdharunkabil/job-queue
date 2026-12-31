@@ -1,24 +1,13 @@
 import { pool } from './db';
-import { processNext, sleep } from './queue';
+import { runWorker } from './queue';
 
 let running = true;
-process.on('SIGINT', () => {
+const stop = () => {
   console.log('Stopping after the current job...');
   running = false;
-});
+};
+process.on('SIGINT', stop);
+process.on('SIGTERM', stop);
 
-async function main() {
-  console.log(`Worker ${process.pid} started`);
-
-  while (running) {
-    const worked = await processNext();
-    if (!worked) await sleep(1000);
-  }
-
-  await pool.end();
-}
-
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+console.log(`Worker ${process.pid} started`);
+runWorker(() => running).then(() => pool.end());

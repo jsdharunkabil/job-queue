@@ -17,3 +17,6 @@ CREATE INDEX IF NOT EXISTS jobs_pending_idx
 
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS jobs_idempotency_key_idx ON jobs (idempotency_key);
+
+-- keeps the stuck-job check fast when the table is large
+CREATE INDEX IF NOT EXISTS jobs_processing_idx ON jobs (updated_at) WHERE status = 'processing';

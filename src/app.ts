@@ -4,6 +4,19 @@ import { pool } from './db';
 export const app = express();
 app.use(express.json());
 
+app.get('/health', (_req, res) => {
+  res.json({ status: 'ok' });
+});
+
+// If API_KEY is set, creating or retrying jobs requires it
+app.use((req, res, next) => {
+  const apiKey = process.env.API_KEY;
+  if (apiKey && req.method === 'POST' && req.get('X-API-Key') !== apiKey) {
+    return res.status(401).json({ error: 'missing or wrong X-API-Key' });
+  }
+  next();
+});
+
 const JOB_TYPES = ['send_email'];
 
 app.post('/jobs', async (req, res) => {
@@ -14,6 +27,12 @@ app.post('/jobs', async (req, res) => {
   }
   if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
     return res.status(400).json({ error: 'payload must be an object' });
+  }
+
+    // stop one request from blocking a worker for longer than the 30s lease
+  const { delayMs } = payload;
+  if (delayMs !== undefined && !(typeof delayMs === 'number' && delayMs >= 0 && delayMs <= 20000)) {
+    return res.status(400).json({ error: 'delayMs must be a number from 0 to 20000' });
   }
 
   const key = req.get('Idempotency-Key') ?? null;
